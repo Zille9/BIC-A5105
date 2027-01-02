@@ -37,7 +37,7 @@ Der Emulator bildet die Zentraleinheit, das Video-Interface-System (VIS), die Di
 
 ## Hardware-Voraussetzungen & Pinbelegung
 
-Getestet auf **Olimex ESP32-SBC-FabGL** (mit PSRAM empfohlen für 128 KB VRAM + mehrere 64-KB-RAM-Slots):
+Getestet auf **Olimex ESP32-SBC-FabGL** (nur mit PSRAM lauffähig für 128 KB VRAM + mehrere 64-KB-RAM-Slots):
 
 | Komponente | GPIO / Pin | Hinweis |
 | :--- | :--- | :--- |
@@ -57,7 +57,7 @@ Getestet auf **Olimex ESP32-SBC-FabGL** (mit PSRAM empfohlen für 128 KB VRAM + 
 
 1. Repository klonen oder herunterladen.
 2. Im Sketch prüfen, ob `SD_MISO_PIN` zu deinem Board passt (`35` für Olimex ESP32-SBC-FabGL, `2` für TTGO VGA32).
-3. Sketch auf den ESP32 kompilieren und flashen (PSRAM aktivieren, sofern auf dem Board vorhanden).
+3. Sketch auf den ESP32 kompilieren und flashen (PSRAM aktivieren).
 4. Auf einer FAT32-formatierten SD-Karte einen Ordner **`/A5105`** anlegen und gewünschte Disketten-Images (z. B. `BIC_SYS.img`), `.BAS`-, `.SCR`- oder `.BMP`-Dateien hineinkopieren.
 5. Nach dem Einschalten startet der BIC A5105 automatisch von der in **Laufwerk A:** hinterlegten Systemdiskette (oder direkt ins RBASIC, wenn kein Image eingelegt ist).
 
