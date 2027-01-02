@@ -9,7 +9,7 @@
 //              Warm+Kaltstart                         F10 - Shift+F10             //
 //              umfangreiches SD-Karten-Menu BAS, SCR, BMP - Laden+Speichern,      //
 //              Disk-Img:Erstellen/Einlegen/Auswerfen, Datei:Import/Export         //
-//     Sound: U8253 CTC + Rauschgenerator -> GPIO 25  nicht implementiert          //
+//              Sound: U8253 CTC + Rauschgenerator -> GPIO 25                      //
 //              für Olimex ESP32-SBC-FabGL / TTGO VGA32                            //
 //                                                                                 //
 /////////////////////////////////////////////////////////////////////////////////////
@@ -19,6 +19,8 @@
 #include "emudevs/Z80.h"
 #include "a5105_rom.h"   // const uint8_t a5105_sys_rom[40960]
 #include "a5105_dse_rom.h" // 16 KB DSE K5651 Disk-ROM ("AB" ab 0x4000 in Slot 1)
+#include <soc/rtc_io_reg.h>
+#include <soc/sens_reg.h>
 
 #include <Preferences.h>
 Preferences a5105_prefs;
@@ -35,7 +37,7 @@ static SPIClass sdSPI(HSPI);
 static bool sd_ready = false;
 bool     sd_menu_active  = false;
 bool     sd_menu_dirty   = false;
-String   sd_files[64];
+String   sd_files[128];
 int      sd_file_count   = 0;
 int      sd_menu_sel     = 0;
 int      sd_menu_scroll  = 0;
@@ -109,6 +111,7 @@ uint8_t  fdc_seek_st0    = 0x20;
 uint32_t fdc_motor_ready_ms = 0;
 
 bool img_del_confirm = false;
+uint64_t total_z80_cycles = 0;
 
 // --- NEC uPD7220 GDC EMULATOR (Ports 0x98 = Param/Data, 0x99 = Cmd/Status) ---
 struct UPD7220 {
@@ -169,6 +172,7 @@ const uint8_t pal_bgr[16][3] = {
   { 255, 255, 255 }  // 15: Weiß
 };
 
+bool cpm_ws_arrows = false; // F7: Pfeiltasten für CP/M-Com
 
 // --- IMAGE-EXPLORER & EXPORT (aus LW A: nach /A5105/ auf SD-Karte) ---
 bool     img_view_active = false;
@@ -178,8 +182,344 @@ int      img_file_count  = 0;
 int      img_menu_sel    = 0;
 int      img_menu_scroll = 0;
 
+// --- SOUNDCHIP DES BIC A5105 (3 Tonkanäle + Rauschgenerator + Hüllkurve -> GPIO 25 DAC) ---
+uint8_t  psg_reg[16]     = { 0 };
+uint8_t  psg_reg_sel     = 0;
+hw_timer_t* psg_timer    = nullptr;
+
+// Synthese-Zustand (läuft im 22.050-Hz-Timer-Interrupt)
+volatile uint32_t psg_cnt[3]     = { 0, 0, 0 };
+volatile uint8_t  psg_out_bit[3] = { 0, 0, 0 };
+volatile uint32_t psg_noise_cnt  = 0;
+volatile uint32_t psg_lfsr       = 0x1FFFF; // 17-Bit Rausch-Schieberegister
+volatile uint32_t psg_env_cnt    = 0;
+volatile uint8_t  psg_env_step   = 0;       // 0..31 innerhalb eines Halbzyklus
+volatile uint8_t  psg_env_vol    = 15;
+volatile bool     psg_env_hold   = false;
+volatile bool     psg_env_alt    = false;
+volatile bool     psg_env_att    = false;
+
+// Logarithmische Lautstärketabelle (wie im echten AY-3-8910 / VIS-Soundchip, 0..15 -> 0..80 pro Kanal)
+const uint8_t psg_vol_table[16] = {
+  0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 36, 48, 62, 74, 84
+};
 
 
+// --- 2. SCHLANKE HARDWARE-TASTATURMATRIX (für F-Tasten, ALT, CTRL+C & Spiele) ---
+void updateA5105KeyMatrix(fabgl::VirtualKey vk, int ascii, bool down) {
+  int row = -1, bit = -1;
+  bool force_shift = false;
+  bool no_shift    = false;
+
+  // In updateA5105KeyMatrix() direkt am Anfang (vor switch (vk)) einfügen:
+  if (cpm_ws_arrows) {
+    int target_row = -1, target_bit = -1;
+    if      (vk == fabgl::VK_UP)       {
+      target_row = 4;  // CTRL+K (Hoch)
+      target_bit = 0;
+    }
+    else if (vk == fabgl::VK_DOWN)     {
+      target_row = 3;  // CTRL+J (Runter)
+      target_bit = 7;
+    }
+    else if (vk == fabgl::VK_LEFT)     {
+      target_row = 3;  // CTRL+H (Links)
+      target_bit = 5;
+    }
+    else if (vk == fabgl::VK_RIGHT)    {
+      target_row = 3;  // CTRL+I (Rechts)
+      target_bit = 6;
+    }
+    else if (vk == fabgl::VK_PAGEDOWN)   {
+      target_row = 4;  // CTRL+R (PageDown)
+      target_bit = 7;
+    }
+    else if (vk == fabgl::VK_PAGEUP) {
+      target_row = 3;  // CTRL+H (PageUp)
+      target_bit = 5;
+    }
+    else if (vk == fabgl::VK_END)      {
+      target_row = 5;  // CTRL+Z (End)
+      target_bit = 7;
+    }
+    else if (vk == fabgl::VK_HOME)     {
+      target_row = 4;  // CTRL+Q (Pos1 / Home)
+      target_bit = 6;
+    }
+
+    if (target_row >= 0) {
+      if (down) {
+        key_matrix[6] &= ~(1 << 2); // CTRL drücken
+        key_matrix[target_row] &= ~(1 << target_bit);
+      } else {
+        key_matrix[target_row] |= (1 << target_bit);
+        key_matrix[6] |= (1 << 2);  // CTRL loslassen
+      }
+      return;
+    }
+  }
+
+
+  switch (vk) {
+    case fabgl::VK_LSHIFT:
+    case fabgl::VK_RSHIFT:    row = 6; bit = 0; break; // SHIFT
+    case fabgl::VK_ESCAPE:    row = 6; bit = 1; break; // ESC
+    case fabgl::VK_LCTRL:
+    case fabgl::VK_RCTRL:     row = 6; bit = 2; break; // CTRL
+    case fabgl::VK_LALT:      row = 6; bit = 3; break; // GRAPH
+    case fabgl::VK_CAPSLOCK:  row = 6; bit = 4; break; // CAPS LOCK
+    case fabgl::VK_F6:
+    case fabgl::VK_PAUSE:
+      if (down) {
+        key_matrix[6] &= ~(1 << 2); // CTRL drücken
+        key_matrix[3] &= ~(1 << 0); // C drücken -> Break / Warmstart (0x03)
+      } else {
+        memset(key_matrix, 0xFF, sizeof(key_matrix));
+      }
+      return;
+    case fabgl::VK_F5:        row = 6; bit = 5; break; // PF5 -> run
+    case fabgl::VK_F4:        row = 6; bit = 6; break; // PF4 -> list
+    case fabgl::VK_F3:        row = 6; bit = 7; break; // PF3 -> load"
+
+    case fabgl::VK_F2:        row = 7; bit = 0; break; // PF2 -> auto
+    case fabgl::VK_F1:        row = 7; bit = 1; break; // PF1 -> screen
+    case fabgl::VK_RALT:      row = 7; bit = 4; break; // ALT (Zeichensatz 1/2)
+    case fabgl::VK_BACKSPACE: row = 8; bit = 4; break; // Backspace
+    case fabgl::VK_DELETE:    row = 8; bit = 3; break; // DEL
+    case fabgl::VK_INSERT:    row = 8; bit = 2; break; // INS MODE
+    case fabgl::VK_RETURN:
+    case fabgl::VK_KP_ENTER:  row = 7; bit = 7; break; // ENTER
+
+    case fabgl::VK_SPACE:     row = 8; bit = 0; break; // SPACE
+    case fabgl::VK_HOME:      row = 8; bit = 1; break; // HOME
+    case fabgl::VK_LEFT:      row = 8; bit = 4; break; // Cursor links
+    case fabgl::VK_UP:        row = 8; bit = 5; break; // Cursor hoch
+    case fabgl::VK_DOWN:      row = 8; bit = 6; break; // Cursor runter
+    case fabgl::VK_RIGHT:     row = 8; bit = 7; break; // Cursor rechts
+    default: break;
+  }
+
+  if (row < 0 && ascii > 0) {
+    switch (ascii) {
+      case '0':  row = 0; bit = 0; no_shift = true; break;
+      case '1':  row = 0; bit = 1; no_shift = true; break;
+      case '2':  row = 0; bit = 2; no_shift = true; break;
+      case '3':  row = 0; bit = 3; no_shift = true; break;
+      case '4':  row = 0; bit = 4; no_shift = true; break;
+      case '5':  row = 0; bit = 5; no_shift = true; break;
+      case '6':  row = 0; bit = 6; no_shift = true; break;
+      case '7':  row = 0; bit = 7; no_shift = true; break;
+      case '=':  row = 0; bit = 0; force_shift = true; break;
+      case '!':  row = 0; bit = 1; force_shift = true; break;
+      case '"':  row = 0; bit = 2; force_shift = true; break;
+      case '\\': row = 0; bit = 3; force_shift = true; break;
+      case '$':  row = 0; bit = 4; force_shift = true; break;
+      case '%':  row = 0; bit = 5; force_shift = true; break;
+      case '&':  row = 0; bit = 6; force_shift = true; break;
+      case '/':  row = 0; bit = 7; force_shift = true; break;
+
+      case '8':  row = 1; bit = 0; no_shift = true; break;
+      case '9':  row = 1; bit = 1; no_shift = true; break;
+      case '<':  row = 1; bit = 2; no_shift = true; break;
+      case '+':  row = 1; bit = 3; no_shift = true; break;
+      case 0xF6: row = 1; bit = 4; no_shift = true; break; // ö
+      case 0xE4: row = 1; bit = 5; no_shift = true; break; // ä
+      case 0xFC: row = 1; bit = 6; no_shift = true; break; // ü
+      case '#':  row = 1; bit = 7; no_shift = true; break;
+      case '(':  row = 1; bit = 0; force_shift = true; break;
+      case ')':  row = 1; bit = 1; force_shift = true; break;
+      case '>':  row = 1; bit = 2; force_shift = true; break;
+      case '*':  row = 1; bit = 3; force_shift = true; break;
+      case 0xD6: row = 1; bit = 4; force_shift = true; break; // Ö
+      case 0xC4: row = 1; bit = 5; force_shift = true; break; // Ä
+      case 0xDC: row = 1; bit = 6; force_shift = true; break; // Ü
+      case '^':  row = 1; bit = 7; force_shift = true; break;
+
+      case '\'': row = 2; bit = 0; no_shift = true; break;
+      case '?':  row = 2; bit = 1; no_shift = true; break;
+      case ',':  row = 2; bit = 2; no_shift = true; break;
+      case '.':  row = 2; bit = 3; no_shift = true; break;
+      case '-':  row = 2; bit = 4; no_shift = true; break;
+      case 'a':  row = 2; bit = 6; no_shift = true; break;
+      case 'b':  row = 2; bit = 7; no_shift = true; break;
+      case '`':  row = 2; bit = 0; force_shift = true; break;
+      case 0xDF: row = 2; bit = 1; force_shift = true; break; // ß
+      case ';':  row = 2; bit = 2; force_shift = true; break;
+      case ':':  row = 2; bit = 3; force_shift = true; break;
+      case '_':  row = 2; bit = 4; force_shift = true; break;
+      case 'A':  row = 2; bit = 6; force_shift = true; break;
+      case 'B':  row = 2; bit = 7; force_shift = true; break;
+
+      default:
+        if (ascii >= 1 && ascii <= 26) {
+          int idx = (ascii - 1) + 22;
+          row = idx / 8;
+          bit = idx % 8;
+        } else if (ascii >= 'c' && ascii <= 'z') {
+          int idx = (ascii - 'a') + 22;
+          row = idx / 8;
+          bit = idx % 8;
+          no_shift = true;
+        } else if (ascii >= 'C' && ascii <= 'Z') {
+          int idx = (ascii - 'A') + 22;
+          row = idx / 8;
+          bit = idx % 8;
+          force_shift = true;
+        }
+        break;
+    }
+  }
+
+  if (row >= 0 && row < 11 && bit >= 0 && bit < 8) {
+    if (down) {
+      if (force_shift)   key_matrix[6] &= ~(1 << 0);
+      else if (no_shift) key_matrix[6] |=  (1 << 0);
+      key_matrix[row] &= ~(1 << bit);
+    } else {
+      key_matrix[row] |= (1 << bit);
+      if (force_shift)   key_matrix[6] |=  (1 << 0);
+    }
+  }
+}
+
+/*
+  // --- A5105 TASTATURMATRIX-ZUORDNUNG (11 Zeilen x 8 Spalten) ---
+  void updateA5105KeyMatrix(fabgl::VirtualKey vk, int ascii, bool down) {
+  int row = -1, bit = -1;
+  bool force_shift = false;
+  bool no_shift    = false;
+
+  // 1. Steuer- & Funktionstasten (Reihen 6, 7, 8 der A5105-Matrix)
+  switch (vk) {
+    case fabgl::VK_LSHIFT:
+    case fabgl::VK_RSHIFT:    row = 6; bit = 0; break; // Bit 0 = SHIFT
+    case fabgl::VK_ESCAPE:    row = 6; bit = 1; break; // Bit 1 = ESC (0x1B)
+    case fabgl::VK_LCTRL:
+    case fabgl::VK_RCTRL:     row = 6; bit = 2; break; // Bit 2 = CTRL (3x RRCA -> Carry!)
+    case fabgl::VK_LALT:      row = 6; bit = 3; break; // Bit 3 = GRAPH
+    case fabgl::VK_CAPSLOCK:  row = 6; bit = 4; break; // Bit 4 = CAPS LOCK
+    case fabgl::VK_F6:
+    case fabgl::VK_PAUSE:
+      if (down) {
+        key_matrix[6] &= ~(1 << 2); // Bit 2 = CTRL drücken!
+        key_matrix[3] &= ~(1 << 0); // C drücken -> Break / Warmstart (0x03)!
+      } else {
+        memset(key_matrix, 0xFF, sizeof(key_matrix));
+      }
+      return;
+    case fabgl::VK_F5:        row = 6; bit = 5; break; // PF5 -> run
+    case fabgl::VK_F4:        row = 6; bit = 6; break; // PF4 -> list
+    case fabgl::VK_F3:        row = 6; bit = 7; break; // PF3 -> load"
+
+    case fabgl::VK_F2:        row = 7; bit = 0; break; // PF2 -> auto
+    case fabgl::VK_F1:        row = 7; bit = 1; break; // PF1 -> screen
+    case fabgl::VK_RALT:      row = 7; bit = 4; break; // ALT
+    case fabgl::VK_BACKSPACE: row = 8; bit = 4; break; // Backspace
+    case fabgl::VK_DELETE:    row = 8; bit = 3; break; // DEL / BS
+    case fabgl::VK_INSERT:    row = 8; bit = 2; break; // INS MODE
+    case fabgl::VK_RETURN:
+    case fabgl::VK_KP_ENTER:  row = 7; bit = 7; break; // ENTER
+
+    case fabgl::VK_SPACE:     row = 8; bit = 0; break; // SPACE
+    case fabgl::VK_HOME:      row = 8; bit = 1; break; // HOME
+    case fabgl::VK_LEFT:      row = 8; bit = 4; break; // Cursor links
+    case fabgl::VK_UP:        row = 8; bit = 5; break; // Cursor hoch
+    case fabgl::VK_DOWN:      row = 8; bit = 6; break; // Cursor runter
+    case fabgl::VK_RIGHT:     row = 8; bit = 7; break; // Cursor rechts
+    default: break;
+  }
+
+  // 2. Exakte A5105-Zeichentabelle aus ROM 0x0620..0x067F (Reihen 0..5)
+  if (row < 0 && ascii > 0) {
+    switch (ascii) {
+      // --- Reihe 0 (ungeschiftet: 0..7 | mit SHIFT: = ! " \ $ % & /) ---
+      case '0': row = 0; bit = 0; no_shift = true; break;
+      case '1': row = 0; bit = 1; no_shift = true; break;
+      case '2': row = 0; bit = 2; no_shift = true; break;
+      case '3': row = 0; bit = 3; no_shift = true; break;
+      case '4': row = 0; bit = 4; no_shift = true; break;
+      case '5': row = 0; bit = 5; no_shift = true; break;
+      case '6': row = 0; bit = 6; no_shift = true; break;
+      case '7': row = 0; bit = 7; no_shift = true; break;
+
+      case '=':  row = 0; bit = 0; force_shift = true; break;
+      case '!':  row = 0; bit = 1; force_shift = true; break;
+      case '"':  row = 0; bit = 2; force_shift = true; break;
+      case '\\': row = 0; bit = 3; force_shift = true; break;
+      case '$':  row = 0; bit = 4; force_shift = true; break;
+      case '%':  row = 0; bit = 5; force_shift = true; break;
+      case '&':  row = 0; bit = 6; force_shift = true; break;
+      case '/':  row = 0; bit = 7; force_shift = true; break;
+
+      // --- Reihe 1 (ungeschiftet: 8 9 < + ö ä ü # | mit SHIFT: ( ) > * Ö Ä Ü ^) ---
+      case '8':    row = 1; bit = 0; no_shift = true; break;
+      case '9':    row = 1; bit = 1; no_shift = true; break;
+      case '<':    row = 1; bit = 2; no_shift = true; break;
+      case '+':    row = 1; bit = 3; no_shift = true; break;
+      case 0xF6:   row = 1; bit = 4; no_shift = true; break; // ö (Latin-1 0xF6)
+      case 0xE4:   row = 1; bit = 5; no_shift = true; break; // ä (Latin-1 0xE4)
+      case 0xFC:   row = 1; bit = 6; no_shift = true; break; // ü (Latin-1 0xFC)
+      case '#':    row = 1; bit = 7; no_shift = true; break;
+
+      case '(':    row = 1; bit = 0; force_shift = true; break;
+      case ')':    row = 1; bit = 1; force_shift = true; break;
+      case '>':    row = 1; bit = 2; force_shift = true; break;
+      case '*':    row = 1; bit = 3; force_shift = true; break;
+      case 0xD6:   row = 1; bit = 4; force_shift = true; break; // Ö (Latin-1 0xD6)
+      case 0xC4:   row = 1; bit = 5; force_shift = true; break; // Ä (Latin-1 0xC4)
+      case 0xDC:   row = 1; bit = 6; force_shift = true; break; // Ü (Latin-1 0xDC)
+      case '^':    row = 1; bit = 7; force_shift = true; break;
+
+      // --- Reihe 2 (ungeschiftet: ' ? , . - a b | mit SHIFT: ` ß ; : _ A B) ---
+      case '\'':   row = 2; bit = 0; no_shift = true; break;
+      case '?':    row = 2; bit = 1; no_shift = true; break;
+      case ',':    row = 2; bit = 2; no_shift = true; break;
+      case '.':    row = 2; bit = 3; no_shift = true; break;
+      case '-':    row = 2; bit = 4; no_shift = true; break;
+      case 'a':    row = 2; bit = 6; no_shift = true; break;
+      case 'b':    row = 2; bit = 7; no_shift = true; break;
+
+      case '`':    row = 2; bit = 0; force_shift = true; break;
+      case 0xDF:   row = 2; bit = 1; force_shift = true; break; // ß (Latin-1 0xDF)
+      case ';':    row = 2; bit = 2; force_shift = true; break;
+      case ':':    row = 2; bit = 3; force_shift = true; break;
+      case '_':    row = 2; bit = 4; force_shift = true; break;
+      case 'A':    row = 2; bit = 6; force_shift = true; break;
+      case 'B':    row = 2; bit = 7; force_shift = true; break;
+
+      // --- Reihe 3..5: Buchstaben c..z / C..Z ---
+      default:
+        if (ascii >= 1 && ascii <= 26) {
+          int idx = (ascii - 1) + 22; // CTRL+A (1) -> a=22 .. CTRL+Z (26) -> z=47
+          row = idx / 8;
+          bit = idx % 8;
+        } else if (ascii >= 'c' && ascii <= 'z') {
+          int idx = (ascii - 'a') + 22; // a=22 (Row 2 Bit 6) .. z=47 (Row 5 Bit 7)
+          row = idx / 8;
+          bit = idx % 8;
+          no_shift = true;
+        } else if (ascii >= 'C' && ascii <= 'Z') {
+          int idx = (ascii - 'A') + 22;
+          row = idx / 8;
+          bit = idx % 8;
+          force_shift = true;
+        }
+        break;
+    }
+  }
+
+  if (row >= 0 && row < 11 && bit >= 0 && bit < 8) {
+    if (down) {
+      if (force_shift)   key_matrix[6] &= ~(1 << 0);
+      else if (no_shift) key_matrix[6] |=  (1 << 0);
+      key_matrix[row] &= ~(1 << bit);
+    } else {
+      key_matrix[row] |= (1 << bit);
+      if (force_shift)   key_matrix[6] |=  (1 << 0);
+    }
+  }
+  }
+*/
 // ############### OSD-Anzeige ###################################
 void showA5105OSD(const char* msg, uint32_t duration_ms = 2500) {
   snprintf(osd_buf, sizeof(osd_buf), " %s ", msg);
@@ -187,6 +527,117 @@ void showA5105OSD(const char* msg, uint32_t duration_ms = 2500) {
   osd_until_ms = millis() + duration_ms;
 }
 
+
+void resetA5105Envelope() {
+  uint8_t shape = psg_reg[13] & 0x0F;
+  psg_env_cnt  = 0;
+  psg_env_step = 0;
+  psg_env_hold = false;
+  // Laut Handbuch S. 8: Bit 2 = Attack (1 = ansteigend /, 0 = abklingend \)
+  psg_env_att  = (shape & 0x04) != 0;
+  psg_env_alt  = (shape & 0x02) != 0;
+  psg_env_vol  = psg_env_att ? 0 : 15;
+}
+
+void IRAM_ATTR onA5105AudioTimer() {
+  // Mastertakt FT = 3.750.000 Hz, Teiler = 32 -> Basis-Takt = 117.187,5 Hz
+  // Bei 22.050 Hz Abtastrate entspricht 1 Sample = 5,3146 Basis-Takten (in Festkomma 16.16: 348300)
+  //const uint32_t STEP_FP16 = 348300UL; // (117187.5 / 22050.0) * 65536
+  const uint32_t STEP_FP16 = 696600UL; // (117187.5 / 11111.1) * 65536
+
+  // 1. Drei Tonkanäle (A, B, C)
+  for (int ch = 0; ch < 3; ch++) {
+    uint16_t period = psg_reg[ch * 2] | ((uint16_t)(psg_reg[ch * 2 + 1] & 0x0F) << 8);
+    if (period == 0) period = 1;
+    uint32_t limit = (uint32_t)period << 16;
+    psg_cnt[ch] += STEP_FP16;
+    while (psg_cnt[ch] >= limit) {
+      psg_cnt[ch] -= limit;
+      psg_out_bit[ch] ^= 1;
+    }
+  }
+
+  // 2. Rauschgenerator (Register 6: 0..31)
+  uint8_t n_per = psg_reg[6] & 0x1F;
+  if (n_per == 0) n_per = 1;
+  uint32_t n_limit = (uint32_t)n_per << 16;
+  psg_noise_cnt += STEP_FP16;
+  while (psg_noise_cnt >= n_limit) {
+    psg_noise_cnt -= n_limit;
+    uint32_t bit0 = (psg_lfsr ^ (psg_lfsr >> 3)) & 1;
+    psg_lfsr = (psg_lfsr >> 1) | (bit0 << 16);
+  }
+  uint8_t noise_bit = psg_lfsr & 1;
+
+  // 3. Hüllkurvengenerator (Register 11/12 = Periode, Register 13 = Form 0..15)
+  uint16_t env_per = psg_reg[11] | ((uint16_t)psg_reg[12] << 8);
+  if (env_per == 0) env_per = 1;
+  uint32_t env_limit = (uint32_t)env_per << 16;
+  psg_env_cnt += STEP_FP16;
+  while (psg_env_cnt >= env_limit) {
+    psg_env_cnt -= env_limit;
+    if (!psg_env_hold) {
+      psg_env_step++;
+      if (psg_env_step >= 16) {
+        psg_env_step = 0;
+        uint8_t shape = psg_reg[13] & 0x0F;
+        // Continue-Bit (Bit 3): 0 = nach einem Durchlauf stoppen & auf 0 gehen (Formen 0..7)
+        if ((shape & 0x08) == 0) {
+          psg_env_hold = true;
+          psg_env_vol  = 0;
+        } else {
+          // Hold-Bit (Bit 0): 1 = nach einem Durchlauf auf Endwert stehen bleiben (Formen 9, 11, 13, 15)
+          if (shape & 0x01) {
+            psg_env_hold = true;
+            psg_env_vol  = (psg_env_att ^ psg_env_alt) ? 15 : 0;
+          } else if (psg_env_alt) {
+            // Alternate-Bit (Bit 1): Richtung umkehren (Formen 10, 14)
+            psg_env_att = !psg_env_att;
+          }
+        }
+      }
+      if (!psg_env_hold) {
+        psg_env_vol = psg_env_att ? psg_env_step : (15 - psg_env_step);
+      }
+    }
+  }
+
+  // 4. Mixer (Register 7: Active-High! Bits 0..2 = Ton A/B/C, Bits 3..5 = Rauschen A/B/C)
+  uint8_t mixer = psg_reg[7];
+  uint16_t mix_sum = 0;
+
+  for (int ch = 0; ch < 3; ch++) {
+    bool tone_en  = (mixer & (1 << ch)) != 0;
+    bool noise_en = (mixer & (1 << (ch + 3))) != 0;
+
+    // Wenn weder Ton noch Rauschen aktiv ist -> Kanal stumm
+    if (!tone_en && !noise_en) continue;
+
+    // Signal kombiniert (Active-High: Ausgang 1, wenn aktives Signal high ist)
+    uint8_t sig = 0;
+    if (tone_en  && psg_out_bit[ch]) sig = 1;
+    if (noise_en && noise_bit)       sig = 1;
+
+    if (sig) {
+      uint8_t vol_reg = psg_reg[8 + ch];
+      uint8_t vol = (vol_reg & 0x10) ? psg_env_vol : (vol_reg & 0x0F);
+      mix_sum += psg_vol_table[vol];
+    }
+  }
+
+  // Über den eingebauten 8-Bit-DAC auf GPIO 25 ausgeben (0..252)
+  //dacWrite(A5105_AUDIO_PIN, (uint8_t)mix_sum);
+  // Direkter 8-Bit-DAC-Registerzugriff auf GPIO 25 (DAC1) ohne Mutex-Bremse:
+  SET_PERI_REG_BITS(RTC_IO_PAD_DAC1_REG, RTC_IO_PDAC1_DAC, (uint8_t)mix_sum, RTC_IO_PDAC1_DAC_S);
+}
+
+void initA5105Audio() {
+  dacWrite(A5105_AUDIO_PIN, 0); // Initialisiert den DAC-Pin einmalig sauber
+  psg_timer = timerBegin(0, 80, true);
+  timerAttachInterrupt(psg_timer, &onA5105AudioTimer, true);
+  timerAlarmWrite(psg_timer, 90, true); // 90 us = ~11.111 Hz (braucht < 0.3% CPU!)
+  timerAlarmEnable(psg_timer);
+}
 
 bool mountA5105Disk(uint8_t drv, const String & filename, bool show_osd = true) {
   if (drv > 1 || !sd_ready) return false;
@@ -774,6 +1225,45 @@ void startSaveA5105File(String name) {
   showA5105OSD(msg);
 }
 
+void importAllFilesToA5105Image() {
+  if (!sd_ready || !a5105_disk_ok[0]) {
+    showA5105OSD("FEHLER: Kein Image in LW A: eingelegt!");
+    return;
+  }
+  if (a5105_disk_size[0] < 780000UL) {
+    showA5105OSD("FEHLER: Nur 800-KB-Images unterstuetzt!");
+    return;
+  }
+
+  int ok_count   = 0;
+  int skip_count = 0;
+
+  for (int i = 0; i < sd_file_count; i++) {
+    String up = sd_files[i];
+    up.toUpperCase();
+    // Disk-Images (.IMG / .DSK) überspringen
+    if (up.endsWith(".IMG") || up.endsWith(".DSK")) {
+      skip_count++;
+      continue;
+    }
+
+    char progress[64];
+    snprintf(progress, sizeof(progress), "Importiere (%d/%d): %s...", i + 1, sd_file_count, sd_files[i].c_str());
+    showA5105OSD(progress, 3000);
+    renderA5105Screen();
+
+    if (importFileToA5105Image(sd_files[i])) {
+      ok_count++;
+    } else {
+      break; // Abbrechen, falls Image-Directory oder Speicherplatz voll ist
+    }
+  }
+
+  char msg[64];
+  snprintf(msg, sizeof(msg), "Batch-Import fertig: %d Dateien nach LW A: kopiert!", ok_count);
+  showA5105OSD(msg, 3500);
+}
+
 
 void scanA5105SDFiles() {
   sd_file_count  = 0;
@@ -783,21 +1273,15 @@ void scanA5105SDFiles() {
 
   File root = SD.open("/A5105");
   if (!root) return;
-  while (sd_file_count < 64) {
+  while (sd_file_count < 128) {
     File entry = root.openNextFile();
     if (!entry) break;
     if (!entry.isDirectory()) {
       String name = String(entry.name());
-      if (name.startsWith("/")) name = name.substring(1);
-      if (name.startsWith(".")) { // Mac-Dateien (._*) & versteckte Dateien ignorieren
-        entry.close();
-        continue;
-      }
-      String up = name;
-      up.toUpperCase();
-      if (up.endsWith(".BAS") || up.endsWith(".TXT") || up.endsWith(".BIN") ||
-          up.endsWith(".SCR") || up.endsWith(".PIC") || up.endsWith(".BMP") ||
-          up.endsWith(".RZG") || up.endsWith(".IMG") || up.endsWith(".DSK")) {
+      int slash = name.lastIndexOf('/');
+      if (slash >= 0) name = name.substring(slash + 1);
+
+      if (name.length() > 0 && !name.startsWith(".")) {
         sd_files[sd_file_count++] = name;
       }
     }
@@ -805,6 +1289,7 @@ void scanA5105SDFiles() {
   }
   root.close();
 }
+
 
 void renderA5105SDMenu() {
   const uint8_t* font = fabgl::FONT_8x8.data;
@@ -914,7 +1399,7 @@ void renderA5105SDMenu() {
     drawRow(20, drv_buf, 11, bg); // Hellgelb für aktive Laufwerke
     drawRow(21, " ------------------------------------------------------------------------------", fg, bg);
     drawRow(22, " [ENTER] -> A:   [2] -> B:   [1/E] Eject A:   [0] Eject B:   [N] Neu .IMG", 14, bg);
-    drawRow(23, " [I] Import  [X] Export/Del  [S] .BAS  [G] .SCR  [B] .BMP  [ESC] Zurueck", fg, bg);
+    drawRow(23, " [I] Imp [A] Alle [X] Exp/Del [S] .BAS [G] .SCR [B] .BMP [ESC] Zurueck", fg, bg);
   }
 }
 
@@ -1364,7 +1849,7 @@ void gdcExecuteVector() {
   uint16_t count = gdc.dc + 1;
 
   if (type == 0) {
-    // Einzelpunkt (PSET / PRESET)
+    if (gdc.ead == 0x4050 && gdc.dad == 0x0001) return;
     gdcWritePixelRMW(gdc.ead, gdc.dad, gdc.mask);
     gdcStepPixel(gdc.dir);
   } else if (type == 1) {
@@ -1420,6 +1905,7 @@ void gdcExecuteVector() {
       gdc.ead++;
     }
   }
+  gdc.dc = 0;
 }
 
 void gdcHandleCommand(uint8_t cmd) {
@@ -1843,12 +2329,19 @@ int readIO(void *context, int address) {
     return (uint8_t)(micros() >> 2);
   }
 
+  // Soundchip Register lesen (Port 0xA2)
+  if (port == 0xA2) {
+    return psg_reg[psg_reg_sel & 0x0F];
+  }
+
+
   return 0xFF;
 }
 
 void writeIO(void *context, int address, int value) {
   uint8_t port = address & 0xFF;
   uint8_t val  = value & 0xFF;
+
 
   // 1. DSE-Steuerlatch (Port 0x48): Bit 4 (0x10) = Terminal Count (TC)
   if (port == 0x48) {
@@ -1996,6 +2489,18 @@ void writeIO(void *context, int address, int value) {
     return;
   }
 
+  // V.24 / IFSS Drucker-Ausgang (Bit-Banging auf Port 0x91 Bit 1 = TxD)
+  if (port == 0x91) {
+
+    return;
+  }
+
+  // Direkte Drucker-Ausgabe (über ROM-Hook 0xFE1F -> OUT (0x8F), A)
+  if (port == 0x8F) {
+    Serial.write(val);
+    return;
+  }
+
   // 4. NEC uPD7220 GDC Command (0x99) & Parameter (0x98)
   if (port == 0x99) {
     gdcHandleCommand(val);
@@ -2012,9 +2517,15 @@ void writeIO(void *context, int address, int value) {
     vram_dirty = true;
     return;
   }
+  static uint8_t cg_bank_bit = 1; // Merkt sich Bit 0 von Port 0x9D für den Zeichengenerator!
+
   if (port == 0x9D) {
-    vis_mode   = val;
-    uint16_t bank_offset = (val & 0x01) ? 0x0800 : 0x0000;
+    cg_bank_bit = val & 0x01; // Immer für Port 0x9E merken!
+    uint16_t cur_pram = gdc.pram[0] | ((uint16_t)gdc.pram[1] << 8);
+    if (cur_pram < 0x4000 || (val & 0x10) == 0) {
+      vis_mode = val;
+    }
+    uint16_t bank_offset = cg_bank_bit ? 0x0800 : 0x0000;
     vis_cg_addr = bank_offset | (vis_cg_addr & 0x07FF);
     vram_dirty = true;
     return;
@@ -2025,18 +2536,36 @@ void writeIO(void *context, int address, int value) {
     return;
   }
   if (port == 0x9E) {
-    uint16_t bank_offset = (vis_mode & 0x01) ? 0x0800 : 0x0000;
+    uint16_t bank_offset = cg_bank_bit ? 0x0800 : 0x0000; // Nutzt cg_bank_bit statt vis_mode!
     vis_cg_addr = bank_offset | ((uint16_t)val << 3);
     return;
   }
+
+
   if (port == 0x9C) {
     uint16_t addr = vis_cg_addr & 0x0FFF;
     vis_chargen[addr] = val;
     if (addr >= 0x0800 && (vis_mode & 0x10) == 0) {
+      // System-Boot: Standardzeichensatz in Bank 0 spiegeln
       vis_chargen[addr & 0x07FF] = val;
+    } else if ((vis_mode & 0x10) != 0) {
+      // BLOAD "...", Z: Nachgeladenen Zeichensatz sofort in beiden Bänken aktivieren!
+      vis_chargen[addr ^ 0x0800] = val;
     }
     vis_cg_addr++;
     vram_dirty = true;
+    return;
+  }
+
+
+  // Soundchip des BIC A5105 (Port 0xA0 = Register-Adresse, Port 0xA1 = Register-Daten)
+  if (port == 0xA0) {
+    psg_reg_sel = val & 0x0F;
+    return;
+  }
+  if (port == 0xA1) {
+    psg_reg[psg_reg_sel] = val;
+    if (psg_reg_sel == 13) resetA5105Envelope(); // Schreiben auf Reg 13 startet die Hüllkurve neu!
     return;
   }
 
@@ -2081,6 +2610,7 @@ void writeIO(void *context, int address, int value) {
     }
     return;
   }
+
 }
 
 // --- VIS 640x200x16 VIDEO-RENDERER (aus 128 KB uPD7220 VRAM) ---
@@ -2094,7 +2624,7 @@ void renderA5105Screen() {
   uint32_t now_ms    = millis();
   bool blink_off     = ((now_ms / 400) % 2) == 1;
   bool osd_active    = (osd_until_ms != 0 && now_ms <= osd_until_ms && osd_text[0] != '\0');
-  bool show_cursor   = gdc.cursor_on && !blink_off && (now_ms > gdc.cursor_hide_until_ms);
+  bool show_cursor   = gdc.cursor_on && (now_ms > gdc.cursor_hide_until_ms);
 
   if (!vram_dirty && blink_off == prev_blink_off && osd_active == prev_osd_active && show_cursor == prev_show_cur) {
     return; // Bild unverändert -> 0 us VGA-Rechenzeit!
@@ -2105,8 +2635,8 @@ void renderA5105Screen() {
   prev_show_cur   = show_cursor;
 
   uint32_t pram_start = gdc.pram[0] | ((uint32_t)gdc.pram[1] << 8);
-  //bool gfx_mode  = ((vis_mode & 0x10) != 0) || (pram_start >= 0x4000);
   bool gfx_mode  = (pram_start >= 0x4000);
+
   if (!gfx_mode) {
     const uint8_t* font = &vis_chargen[(vis_mode & 0x02) ? 0x0000 : 0x0800];
     bool mode_80 = ((vis_mode & 0x01) != 0) || (gdc.pitch >= 80);
@@ -2114,7 +2644,20 @@ void renderA5105Screen() {
     uint16_t cur_ead = gdc.ead & 0xFFFF;
     uint32_t main_ead = (gdc.pram[0] | ((uint32_t)gdc.pram[1] << 8)) & 0x3C00;
 
-    for (int row = 0; row < 24; row++) {
+    // Prüfen, ob in der 25. Hauptzeile (row 24) eigener Text steht (z.B. nach KEY OFF / WINDOW 0,24)
+    uint32_t row24_ead = (main_ead + 24 * cols) & 0xFFFF;
+    bool has_row24_text = false;
+    for (int c = 0; c < cols; c++) {
+      uint8_t ch = gdc_vram[(row24_ead + c) & 0xFFFF] & 0xFF;
+      if (ch != 0x00 && ch != 0x20) {
+        has_row24_text = true;
+        break;
+      }
+    }
+    bool key_line_on = !has_row24_text && ((gdc_vram[0xFF40] & 0xFF) != 0);
+    int  text_rows   = key_line_on ? 24 : 25;
+
+    for (int row = 0; row < text_rows; row++) {
       uint32_t row_ead = (main_ead + (uint32_t)row * cols) & 0xFFFF;
       for (int gy = 0; gy < 8; gy++) {
         int y = (row << 3) + gy;
@@ -2159,28 +2702,30 @@ void renderA5105Screen() {
       }
     }
 
-    uint32_t fn_ead = ((key_matrix[6] & 0x01) == 0) ? 0xFF90 : 0xFF40;
-    for (int gy = 0; gy < 8; gy++) {
-      int y = (24 << 3) + gy;
-      if (y >= 200) continue;
-      uint8_t* line = DisplayController.getScanline(y);
-      for (int col = 0; col < 40; col++) {
-        uint16_t cell = gdc_vram[(fn_ead + col) & 0xFFFF];
-        uint8_t  ch   = cell & 0xFF;
-        uint8_t  attr = (cell >> 8) & 0xFF;
+    if (key_line_on) {
+      uint32_t fn_ead = ((key_matrix[6] & 0x01) == 0) ? 0xFF90 : 0xFF40;
+      for (int gy = 0; gy < 8; gy++) {
+        int y = (24 << 3) + gy;
+        if (y >= 200) continue;
+        uint8_t* line = DisplayController.getScanline(y);
+        for (int col = 0; col < 40; col++) {
+          uint16_t cell = gdc_vram[(fn_ead + col) & 0xFFFF];
+          uint8_t  ch   = cell & 0xFF;
+          uint8_t  attr = (cell >> 8) & 0xFF;
 
-        uint8_t fg = vis_palette[attr & 0x0F];
-        uint8_t bg = vis_palette[(attr >> 5) & 0x07];
-        if (fg == bg && attr == 0) {
-          fg = 15;
-          bg = 0;
-        }
+          uint8_t fg = vis_palette[attr & 0x0F];
+          uint8_t bg = vis_palette[(attr >> 5) & 0x07];
+          if (fg == bg && attr == 0) {
+            fg = 15;
+            bg = 0;
+          }
 
-        uint8_t bits = font[(ch << 3) + gy];
-        int dst = col * 8;
-        for (int b = 0; b < 8; b++) {
-          uint8_t c = (bits & (0x01 << b)) ? fg : bg;
-          line[dst + b] = (c << 4) | c;
+          uint8_t bits = font[(ch << 3) + gy];
+          int dst = col * 8;
+          for (int b = 0; b < 8; b++) {
+            uint8_t c = (bits & (0x01 << b)) ? fg : bg;
+            line[dst + b] = (c << 4) | c;
+          }
         }
       }
     }
@@ -2191,11 +2736,11 @@ void renderA5105Screen() {
     bool mode_hires = (gdc.pitch >= 80) && ((vis_mode & 0x01) != 0); // SCREEN 3: 640x200 (pitch=80 + Bit 0=1)
     bool mode_16col = (gdc.pitch >= 80) && !mode_hires;              // SCREEN 5: 320x200x16 (pitch=80 + Bit 0=0)
 
-    uint8_t pal4[4] = {
-      vis_palette[0],
-      vis_palette[2],
-      vis_palette[4],
-      vis_palette[6]
+    static const uint8_t pal4[4] = {
+      0,  // Farbe 0: Schwarz
+      10, // Farbe 1: Hellgrün
+      9,  // Farbe 2: Hellrot
+      11  // Farbe 3: Hellgelb
     };
 
     for (int y = 0; y < 200; y++) {
@@ -2217,6 +2762,7 @@ void renderA5105Screen() {
           }
         }
       } else if (!mode_hires) {
+        // SCREEN 2: 320x200, 4 Farben (8 Pixel/Wort)
         uint32_t row_ead = start_ead + (uint32_t)y * 40;
         for (int w = 0; w < 40; w++) {
           uint16_t cell = gdc_vram[(row_ead + w) & 0xFFFF];
@@ -2228,6 +2774,7 @@ void renderA5105Screen() {
           }
         }
       } else {
+        // SCREEN 3: 640x200, 4 Farben (8 Pixel/Wort)
         uint32_t row_ead = start_ead + (uint32_t)y * 80;
         for (int w = 0; w < 80; w++) {
           uint16_t cell = gdc_vram[(row_ead + w) & 0xFFFF];
@@ -2246,149 +2793,13 @@ void renderA5105Screen() {
   drawA5105OSD();
 }
 
-// --- A5105 TASTATURMATRIX-ZUORDNUNG (11 Zeilen x 8 Spalten) ---
-void updateA5105KeyMatrix(fabgl::VirtualKey vk, int ascii, bool down) {
-  int row = -1, bit = -1;
-  bool force_shift = false;
-  bool no_shift    = false;
 
-  // 1. Steuer- & Funktionstasten (Reihen 6, 7, 8 der A5105-Matrix)
-  switch (vk) {
-    case fabgl::VK_LSHIFT:
-    case fabgl::VK_RSHIFT:    row = 6; bit = 0; break; // Bit 0 = SHIFT
-    case fabgl::VK_ESCAPE:    row = 6; bit = 1; break; // Bit 1 = ESC (0x1B)
-    case fabgl::VK_LCTRL:
-    case fabgl::VK_RCTRL:     row = 6; bit = 2; break; // Bit 2 = CTRL (3x RRCA -> Carry!)
-    case fabgl::VK_LALT:      row = 6; bit = 3; break; // Bit 3 = GRAPH
-    case fabgl::VK_CAPSLOCK:  row = 6; bit = 4; break; // Bit 4 = CAPS LOCK
-    case fabgl::VK_F6:
-    case fabgl::VK_PAUSE:
-      if (down) {
-        key_matrix[6] &= ~(1 << 2); // Bit 2 = CTRL drücken!
-        key_matrix[3] &= ~(1 << 0); // C drücken -> Break / Warmstart (0x03)!
-      } else {
-        memset(key_matrix, 0xFF, sizeof(key_matrix));
-      }
-      return;
-    case fabgl::VK_F5:        row = 6; bit = 5; break; // PF5 -> run
-    case fabgl::VK_F4:        row = 6; bit = 6; break; // PF4 -> list
-    case fabgl::VK_F3:        row = 6; bit = 7; break; // PF3 -> load"
-
-    case fabgl::VK_F2:        row = 7; bit = 0; break; // PF2 -> auto
-    case fabgl::VK_F1:        row = 7; bit = 1; break; // PF1 -> screen
-    case fabgl::VK_RALT:      row = 7; bit = 4; break; // ALT
-    case fabgl::VK_BACKSPACE: row = 7; bit = 5; break; // Backspace
-    case fabgl::VK_DELETE:    row = 8; bit = 3; break; // DEL / BS
-    case fabgl::VK_INSERT:    row = 8; bit = 2; break; // INS MODE
-    case fabgl::VK_RETURN:
-    case fabgl::VK_KP_ENTER:  row = 7; bit = 7; break; // ENTER
-
-    case fabgl::VK_SPACE:     row = 8; bit = 0; break; // SPACE
-    case fabgl::VK_HOME:      row = 8; bit = 1; break; // HOME
-    case fabgl::VK_LEFT:      row = 8; bit = 4; break; // Cursor links
-    case fabgl::VK_UP:        row = 8; bit = 5; break; // Cursor hoch
-    case fabgl::VK_DOWN:      row = 8; bit = 6; break; // Cursor runter
-    case fabgl::VK_RIGHT:     row = 8; bit = 7; break; // Cursor rechts
-    default: break;
-  }
-
-  // 2. Exakte A5105-Zeichentabelle aus ROM 0x0620..0x067F (Reihen 0..5)
-  if (row < 0 && ascii > 0) {
-    switch (ascii) {
-      // --- Reihe 0 (ungeschiftet: 0..7 | mit SHIFT: = ! " \ $ % & /) ---
-      case '0': row = 0; bit = 0; no_shift = true; break;
-      case '1': row = 0; bit = 1; no_shift = true; break;
-      case '2': row = 0; bit = 2; no_shift = true; break;
-      case '3': row = 0; bit = 3; no_shift = true; break;
-      case '4': row = 0; bit = 4; no_shift = true; break;
-      case '5': row = 0; bit = 5; no_shift = true; break;
-      case '6': row = 0; bit = 6; no_shift = true; break;
-      case '7': row = 0; bit = 7; no_shift = true; break;
-
-      case '=':  row = 0; bit = 0; force_shift = true; break;
-      case '!':  row = 0; bit = 1; force_shift = true; break;
-      case '"':  row = 0; bit = 2; force_shift = true; break;
-      case '\\': row = 0; bit = 3; force_shift = true; break;
-      case '$':  row = 0; bit = 4; force_shift = true; break;
-      case '%':  row = 0; bit = 5; force_shift = true; break;
-      case '&':  row = 0; bit = 6; force_shift = true; break;
-      case '/':  row = 0; bit = 7; force_shift = true; break;
-
-      // --- Reihe 1 (ungeschiftet: 8 9 < + ö ä ü # | mit SHIFT: ( ) > * Ö Ä Ü ^) ---
-      case '8':    row = 1; bit = 0; no_shift = true; break;
-      case '9':    row = 1; bit = 1; no_shift = true; break;
-      case '<':    row = 1; bit = 2; no_shift = true; break;
-      case '+':    row = 1; bit = 3; no_shift = true; break;
-      case 0xF6:   row = 1; bit = 4; no_shift = true; break; // ö (Latin-1 0xF6)
-      case 0xE4:   row = 1; bit = 5; no_shift = true; break; // ä (Latin-1 0xE4)
-      case 0xFC:   row = 1; bit = 6; no_shift = true; break; // ü (Latin-1 0xFC)
-      case '#':    row = 1; bit = 7; no_shift = true; break;
-
-      case '(':    row = 1; bit = 0; force_shift = true; break;
-      case ')':    row = 1; bit = 1; force_shift = true; break;
-      case '>':    row = 1; bit = 2; force_shift = true; break;
-      case '*':    row = 1; bit = 3; force_shift = true; break;
-      case 0xD6:   row = 1; bit = 4; force_shift = true; break; // Ö (Latin-1 0xD6)
-      case 0xC4:   row = 1; bit = 5; force_shift = true; break; // Ä (Latin-1 0xC4)
-      case 0xDC:   row = 1; bit = 6; force_shift = true; break; // Ü (Latin-1 0xDC)
-      case '^':    row = 1; bit = 7; force_shift = true; break;
-
-      // --- Reihe 2 (ungeschiftet: ' ? , . - a b | mit SHIFT: ` ß ; : _ A B) ---
-      case '\'':   row = 2; bit = 0; no_shift = true; break;
-      case '?':    row = 2; bit = 1; no_shift = true; break;
-      case ',':    row = 2; bit = 2; no_shift = true; break;
-      case '.':    row = 2; bit = 3; no_shift = true; break;
-      case '-':    row = 2; bit = 4; no_shift = true; break;
-      case 'a':    row = 2; bit = 6; no_shift = true; break;
-      case 'b':    row = 2; bit = 7; no_shift = true; break;
-
-      case '`':    row = 2; bit = 0; force_shift = true; break;
-      case 0xDF:   row = 2; bit = 1; force_shift = true; break; // ß (Latin-1 0xDF)
-      case ';':    row = 2; bit = 2; force_shift = true; break;
-      case ':':    row = 2; bit = 3; force_shift = true; break;
-      case '_':    row = 2; bit = 4; force_shift = true; break;
-      case 'A':    row = 2; bit = 6; force_shift = true; break;
-      case 'B':    row = 2; bit = 7; force_shift = true; break;
-
-      // --- Reihe 3..5: Buchstaben c..z / C..Z ---
-      default:
-        if (ascii >= 1 && ascii <= 26) {
-          int idx = (ascii - 1) + 22; // CTRL+A (1) -> a=22 .. CTRL+Z (26) -> z=47
-          row = idx / 8;
-          bit = idx % 8;
-        } else if (ascii >= 'c' && ascii <= 'z') {
-          int idx = (ascii - 'a') + 22; // a=22 (Row 2 Bit 6) .. z=47 (Row 5 Bit 7)
-          row = idx / 8;
-          bit = idx % 8;
-          no_shift = true;
-        } else if (ascii >= 'C' && ascii <= 'Z') {
-          int idx = (ascii - 'A') + 22;
-          row = idx / 8;
-          bit = idx % 8;
-          force_shift = true;
-        }
-        break;
-    }
-  }
-
-  if (row >= 0 && row < 11 && bit >= 0 && bit < 8) {
-    if (down) {
-      if (force_shift)   key_matrix[6] &= ~(1 << 0);
-      else if (no_shift) key_matrix[6] |=  (1 << 0);
-      key_matrix[row] &= ~(1 << bit);
-    } else {
-      key_matrix[row] |= (1 << bit);
-      if (force_shift)   key_matrix[6] |=  (1 << 0);
-    }
-  }
-}
 
 
 void setup() {
   Serial.begin(115200);
-  ledcSetup(0, 1000, 8);
-  ledcAttachPin(A5105_AUDIO_PIN, 0);
-  ledcWriteTone(0, 0);
+  initA5105Audio();
+
   memset(key_matrix, 0xFF, sizeof(key_matrix));
   // 64 KB Haupt-RAM & 128 KB Video-RAM (uPD7220) reservieren
   if (psramFound()) {
@@ -2408,18 +2819,12 @@ void setup() {
   if (gdc_vram)   memset(gdc_vram,   0x00, 0x20000);
 
 
-  uint16_t wrzemu_addr = a5105_sys_rom[0x0178] | (a5105_sys_rom[0x0179] << 8);
-  Serial.printf("WRZEMU @ 0x%04X: ", wrzemu_addr);
-  for (int i = wrzemu_addr; i < wrzemu_addr + 28; i++) Serial.printf("%02X ", a5105_sys_rom[i]);
-  Serial.println();
-
-
   Keyboard.begin(GPIO_NUM_33, GPIO_NUM_32);
   PS2Controller.keyboard()->setLayout(&fabgl::GermanLayout);
   DisplayController.begin();
-  DisplayController.setResolution(VGA_640x200_70Hz);
+  DisplayController.setResolution(VGA_640x200_70HzRetro);//VGA_640x200_70Hz);
   for (int y = 0; y < 200; y++) {
-    memset(DisplayController.getScanline(y), 0x00, 320); // Klassisch Blau (0x11)
+    memset(DisplayController.getScanline(y), 0x00, 320);
   }
   sdSPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
   if (SD.begin(SD_CS_PIN, sdSPI)) {
@@ -2445,10 +2850,7 @@ void loop() {
     bool down;
     auto vk = kb->getNextVirtualKey(&down);
 
-    // Doppelte PS/2-Auto-Repeat-Events herausfiltern (der A5105 hat eigenes Auto-Repeat!)
-    /*if (vk == last_vk && down == last_down) continue;
-      last_vk = vk;
-      last_down = down;*/
+
 
     // F9: Integrierten Hex-Monitor ein-/ausschalten (hält Z80-CPU sofort an!)
     if (down && vk == fabgl::VK_F9) {
@@ -2515,6 +2917,14 @@ void loop() {
       continue;
     }
 
+
+
+    if (down && vk == fabgl::VK_F7) {
+      cpm_ws_arrows = !cpm_ws_arrows;
+      showA5105OSD(cpm_ws_arrows ? "Pfeiltasten: CP/M " : "Pfeiltasten: BIC");
+      continue;
+    }
+
     // F8: Turbo-Modus (7,5 MHz <-> 3,75 MHz Originaltakt)
     if (down && vk == fabgl::VK_F8) {
       turbo_mode = !turbo_mode;
@@ -2526,6 +2936,7 @@ void loop() {
     if (down && vk == fabgl::VK_F10) {
       slot_reg = 0x00;
       fdc_motor_ready_ms = 0;
+
       memset(key_matrix, 0xFF, sizeof(key_matrix));
       if (gdc_vram) memset(gdc_vram, 0x00, 0x20000);
       cpu.reset();
@@ -2622,6 +3033,8 @@ void loop() {
           sd_menu_dirty = true;
         } else if (vk == fabgl::VK_DELETE && img_file_count > 0) {
           int prev_sel = img_menu_sel;
+          img_del_confirm = true;
+          sd_menu_dirty   = true;
           if (deleteFileFromA5105Image(img_menu_sel)) {
             scanA5105ImageFiles();
             if (prev_sel >= img_file_count && img_file_count > 0) img_menu_sel = img_file_count - 1;
@@ -2664,6 +3077,10 @@ void loop() {
           sd_menu_active = false;
           importFileToA5105Image(chosen);
         } else showA5105OSD("Images selbst nicht importierbar!");
+      } else if ((vk == fabgl::VK_a || vk == fabgl::VK_A) && sd_file_count > 0) {
+        sd_menu_active = false;
+        vram_dirty     = true;
+        importAllFilesToA5105Image();
       } else if (vk == fabgl::VK_n || vk == fabgl::VK_N) {
         sd_save_mode   = 3;
         sd_save_prompt = true;
@@ -2702,7 +3119,7 @@ void loop() {
       continue;
     }
 
-    // Reguläre A5105-Tastaturmatrix über fabgl::GermanLayout aktualisieren
+    // Reguläre A5105-Tastaturmatrix aktualisieren
     int ascii = kb->virtualKeyToASCII(vk);
     updateA5105KeyMatrix(vk, ascii, down);
   }
@@ -2743,7 +3160,9 @@ void loop() {
     int target_cycles = (turbo_mode || autotype_active) ? 150000 : 75000;
     int cycles = cycle_debt;
     while (cycles < target_cycles) {
-      cycles += cpu.step();
+      int c = cpu.step();
+      cycles += c;
+      total_z80_cycles += c;
     }
     cycle_debt = cycles - target_cycles;
     uint32_t t_cpu = micros() - t0;
@@ -2768,6 +3187,14 @@ void loop() {
                             t_cpu, t_vga, t_total, max_mhz);
             }
     */
+
+    // Drucker-Hook 0xFE1F auf OUT (0x8F), A; RET setzen (sobald ROM ihn initialisiert hat)
+    if (a5105_ram2 && a5105_ram2[0xFE1F] == 0xC9) {
+      a5105_ram2[0xFE1F] = 0xD3; // OUT (0x8F), A
+      a5105_ram2[0xFE20] = 0x8F;
+      a5105_ram2[0xFE21] = 0xC9; // RET
+    }
+
 
 
     renderA5105Screen();
