@@ -5,6 +5,15 @@ Ein hardwarenaher Emulator des DDR-Bildungscomputers **Robotron BIC A5105** (K15
 Der Emulator bildet die Zentraleinheit, das Video-Interface-System (VIS), die Diskettenstation (DSE), den Soundgenerator sowie umfangreiche Komfortfunktionen für SD-Karten- und Disk-Image-Verwaltung in Echtzeit nach.
 
 ![Start](Screenshots/Start.jpg?raw=true)
+![Start](Screenshots/Basic.jpg?raw=true)
+![Start](Screenshots/SCP.jpg?raw=true)
+![Start](Screenshots/KRONENT.jpg?raw=true)
+![Start](Screenshots/TESTBILD.jpg?raw=true)
+![Start](Screenshots/FC.jpg?raw=true)
+![Start](Screenshots/grafik1.jpg?raw=true)
+![Start](Screenshots/grafik2.jpg?raw=true)
+![Start](Screenshots/Buran.jpg?raw=true)
+
 ---
 
 ## Funktionsumfang
